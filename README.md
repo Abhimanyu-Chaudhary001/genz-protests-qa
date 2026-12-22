@@ -199,6 +199,15 @@ file removed, please open an issue.
 
 Wikipedia text loaded at run time is licensed under [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/).
 
+## License
+
+The code in this repository (the `.py` files, `QA.ipynb`, and the documentation) is released under the
+[MIT License](LICENSE).
+
+The MIT License does **not** cover the documents in `data/genz_docs/`. They remain the property of their
+authors and publishers (see [Data sources](#data-sources)), and the license terms set by those owners
+apply. Wikipedia text loaded at run time is under CC BY-SA 4.0.
+
 ## Troubleshooting
 
 | Problem | Fix |
