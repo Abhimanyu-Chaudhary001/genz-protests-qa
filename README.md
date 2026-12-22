@@ -1,0 +1,212 @@
+# Gen Z Protests Q&A
+
+A question-answering system about the Gen Z protests and youth uprisings (Nepal 2025, Kenya, Bangladesh,
+Madagascar, Morocco, Indonesia and others). It answers from a library of reports, Wikipedia and live web
+search, and cites the source of each fact.
+
+```
+question ─► supervisor agent (Gemini)
+               ├─► documents_agent ─► search_documents ─► Chroma vector store (your files + Wikipedia + web)
+               ├─► wikipedia_agent ─► wikipedia_search / wikipedia_read ─► Wikipedia API
+               └─► web_agent       ─► web_search / web_read ─► DuckDuckGo + page download
+            ◄── final answer with sources
+```
+
+## Project layout
+
+| Path | What it is |
+|---|---|
+| `QA.ipynb` | Main notebook: load data, build the vector store, create the agents, ask questions |
+| `document_loader.py` | Loads PDF/TXT/DOCX files, Wikipedia articles and web pages; splits text into chunks |
+| `vector_store.py` | Embedding model, Chroma store, and `index_folder()` that keeps the store in sync with a folder |
+| `agents.py` | Supervisor and subagents (Google Gemini) |
+| `check_retrieval.py` | Command-line check that the vector store retrieves relevant passages for a query |
+| `data/genz_docs/` | Source documents (3 PDF, 3 TXT, 3 DOCX) |
+| `chroma_db/` | The vector database (created on first run; not committed) |
+| `.env` | Your Gemini API key (not committed) |
+| `requirements.txt` | Python packages |
+
+## Setup
+
+**1. Environment** (conda, Python 3.12). The project's environment is called `QA`:
+
+```bash
+conda create -n QA python=3.12
+conda activate QA
+pip install -r requirements.txt
+python -m ipykernel install --user --name qa --display-name "Python (QA)"
+```
+
+`sentence-transformers` installs PyTorch, and `unstructured[pdf,docx]` is also large, so the install
+takes a few minutes.
+
+**2. Gemini API key.** Create a key in [Google AI Studio](https://aistudio.google.com/apikey) and put it
+in a file named `.env` in the project folder:
+
+```
+GOOGLE_API_KEY=your-key-here
+```
+
+`.env` is listed in `.gitignore`. Never commit it or paste the key anywhere public.
+
+**3. Optional:** `brew install libmagic` silences an `unstructured` warning about file-type detection.
+
+## Usage
+
+### Notebook
+
+Open `QA.ipynb`, choose the **Python (QA)** kernel, and run the cells in order:
+
+1. Install packages.
+2. Import libraries.
+3. Load the embedding model.
+4. Download Wikipedia articles and web search results.
+5. Load everything into the Chroma vector store.
+6. Create the agents.
+7. Ask questions.
+
+The first run downloads the embedding model (about 130 MB) and sets up `unstructured`. Both are cached
+after that.
+
+### In Python
+
+```python
+from vector_store import get_embeddings, load_vector_store, index_folder
+from agents import GenZQAAgents
+
+store = load_vector_store(get_embeddings())       # opens (or creates) chroma_db/
+index_folder(store, "data/genz_docs")             # loads new or changed files only
+
+agents = GenZQAAgents(store)                      # all subagents
+print(agents.ask("Why did the Gen Z protests in Nepal start?"))
+```
+
+Choose which sources the supervisor may use:
+
+```python
+GenZQAAgents(store, sources=["documents"])               # your files only
+GenZQAAgents(store, sources=["documents", "wikipedia"])  # files + Wikipedia, no web search
+```
+
+With a source disabled, the document search also leaves out that source's chunks stored in Chroma.
+
+### Checking retrieval (no LLM, no API key)
+
+```bash
+conda activate QA
+python check_retrieval.py                       # default query: "how many students were killed"
+python check_retrieval.py --k 8
+python check_retrieval.py "why was social media banned" --expect "ban|blocked" --expect "social media|platform"
+```
+
+A passage counts as relevant if one of its sentences matches every `--expect` pattern (case-insensitive
+regular expressions), and that sentence is printed as evidence. The script exits with code 0 if anything
+relevant is found and 1 if not, so it can be used in automated tests.
+
+## How it works
+
+### Loading and splitting
+
+| Source | How it is retrieved | Function |
+|---|---|---|
+| Local files | `DirectoryLoader` + `UnstructuredFileLoader` (one Document per PDF page, one per TXT/DOCX file) | `vector_store.index_folder()` |
+| Wikipedia | Wikipedia's official API returns the article as plain text (no scraping) | `document_loader.load_wikipedia()` |
+| Web | DuckDuckGo search via the unofficial `ddgs` library; pages downloaded with `requests` and the main text extracted with `trafilatura` (scraping) | `document_loader.load_web_search()` |
+
+Text is split with LangChain's `RecursiveCharacterTextSplitter` into chunks of 1000 characters with 200
+characters of overlap. Chunks under 100 characters, such as stray headings, are dropped. Every chunk keeps
+its `source` (file name, article title or page title), `file_type`, and `page` (PDFs) or `url` (Wikipedia
+and web).
+
+### Vector store
+
+- **Embeddings:** `BAAI/bge-small-en-v1.5`, a free model that runs locally on the Mac GPU (`mps`) or the
+  CPU. It produces 384-dimensional, normalized vectors and needs no API key.
+- **Store:** Chroma, saved in `chroma_db/`.
+- **Keeping it in sync:** `index_folder()` stores a SHA-256 hash of each file. Re-running it adds new
+  files, replaces the chunks of changed files, and skips unchanged ones. With `remove_missing=True` it
+  also removes files deleted from the folder. A file that fails to load is reported and the rest still
+  load.
+- **No duplicates:** `upsert_chunks()` gives chunks stable ids (`<source>::0`, `<source>::1`, ...), so
+  re-adding a Wikipedia article or web page replaces the old copy.
+
+### Agents
+
+Each agent is a Gemini chat with tools (automatic function calling).
+
+1. **Subagents** search with their tools and get raw text back: passages, a full article or a web page.
+   Each writes a short answer with a source after every fact, using only what its tools returned.
+2. **The supervisor** decides which subagents to ask, reads their answers and writes the final answer.
+   It gives conflicting figures with their sources (for example, death tolls differ between reports) and
+   says so when the sources don't answer the question.
+
+Retrieval itself never calls an LLM. All summarizing and answering is done by Gemini, typically 5–15
+calls per question.
+
+**Models:** `gemini-3.5-flash`, then `gemini-3.8-flash`, then `gemini-3.5-flash-lite`
+(`MODELS` in `agents.py`). If a model is overloaded (503) or rate-limited (429), the next one is used, and
+once a model works, later calls start with it.
+
+## Configuration
+
+| Setting | Where | Default |
+|---|---|---|
+| Gemini models (in order of preference) | `agents.MODELS` | `gemini-3.5-flash`, `gemini-3.8-flash`, `gemini-3.5-flash-lite` |
+| Tool calls per agent turn | `agents.MAX_TOOL_CALLS` | supervisor 6, subagent 8 |
+| Embedding model | `vector_store.EMBEDDING_MODEL` | `BAAI/bge-small-en-v1.5` |
+| Store location / collection | `vector_store.DEFAULT_DIR`, `DEFAULT_COLLECTION` | `chroma_db`, `genz_docs` |
+| Chunk size / overlap | `chunk_size`, `chunk_overlap` arguments | 1000 / 200 characters |
+| Wikipedia articles / web queries to preload | `document_loader.GENZ_WIKI_TITLES`, `GENZ_WEB_QUERIES` | 6 articles, 2 queries |
+
+If you change the embedding model or the chunk settings, delete `chroma_db/` and rebuild the store.
+
+## Known limitations
+
+- **Gemini free tier:** each question uses several calls, so the free quota runs out after a few
+  questions (429 errors). Answers then come from the fallback model or fail until the quota resets.
+- **Web scraping:**
+  - Many sites (Bloomberg, Britannica, SSRN, ResearchGate) block automated downloads and are skipped.
+  - The loader doesn't check `robots.txt` and presents itself as a browser.
+  - Scraped articles are copyrighted: keep them for personal research and don't redistribute them.
+  - DuckDuckGo may limit searches ("No results"), and results change from run to run.
+- **Duplicates across sources:** a web result can repeat a document you already have (for example, the
+  Harvard analysis is both a `.docx` file and a web page), which takes up two search results.
+- **Citations:** the agents usually cite correctly but can make mistakes, such as a page number for a
+  text file. Check important facts against the source.
+- **Chunk boundaries:** a sentence can be split across two chunks, separating a number from its context.
+- **`langchain-community`** (needed for `DirectoryLoader`) is no longer actively maintained and shows a
+  deprecation warning.
+
+## Data sources
+
+The files in `data/genz_docs/` are copies of work by the organizations below. They are included only for
+research and educational use. Copyright stays with the original authors and publishers; read and cite
+the originals. The `.txt` files are web pages saved as plain text. The `.docx` files are article text
+copied from the web pages listed, with menus and captions removed. If you are a rights holder and want a
+file removed, please open an issue.
+
+| File | Source |
+|---|---|
+| `nepal_amnesty_briefing_dec2025.pdf` | Amnesty International, *"We went there to raise our voice, not to be killed": Nepal's deadly crackdown on protesters* (Dec 2025): [amnesty.org](https://www.amnesty.org/en/documents/asa31/0529/2025/en/) |
+| `nepal_isas_insights_768.pdf` | Puspa Sharma, *Unrest and Reckoning: Nepal's Political Watershed*, ISAS Insights No. 768, National University of Singapore (Sep 2025): [isas.nus.edu.sg](https://www.isas.nus.edu.sg/wp-content/uploads/2025/09/Insights-768-HS.pdf) |
+| `global_genz_harvard_ash.pdf` | Erica Chenoweth & Matthew Cebul, *Why Gen-Z Is Rising*, Journal of Democracy 37(1), Jan 2026, Johns Hopkins University Press: [ash.harvard.edu](https://ash.harvard.edu/wp-content/uploads/2026/01/project_muse_977940.pdf) |
+| `nepal_carnegie_genz_topple_government.txt` | Carnegie Endowment for International Peace, *From Streets to Discord: How Nepal's Gen Z Toppled a Government*: [carnegieendowment.org](https://carnegieendowment.org/research/2025/09/nepal-gen-z-topple-government?lang=en) |
+| `global_cfr_genz_protests.txt` | Council on Foreign Relations, *How Global Gen Z Protests Have Shocked and Transformed Governments*: [cfr.org](https://cfr.org/article/how-global-gen-z-protests-have-shocked-and-transformed-governments) |
+| `global_waging_nonviolence_tactics.txt` | Waging Nonviolence, *How Gen Z movements share tactics and challenges* (Jan 2026): [wagingnonviolence.org](https://wagingnonviolence.org/2026/01/how-gen-z-movements-shared-tactics-and-challenges/) |
+| `nepal_harvard_three_part_analysis.docx` | Harvard T.H. Chan School of Public Health, Atrocity Prevention Lab, *The 2025 Gen Z Uprising in Nepal: A Three-Part Analysis* (Part 1): [hsph.harvard.edu](https://hsph.harvard.edu/atrocity-prevention-lab/news/the-2025-gen-z-uprising-in-nepal-a-three-part-analysis) |
+| `nepal_hrw_world_report_2026.docx` | Human Rights Watch, *World Report 2026: Nepal*: [hrw.org](https://www.hrw.org/world-report/2026/country-chapters/nepal) |
+| `nepal_globalvoices_explained.docx` | Supriya Thapa, *Nepal's youth uprising explained: Decades of corruption reach a tipping point*, Global Voices (Oct 2025): [globalvoices.org](https://globalvoices.org/2025/10/14/nepals-youth-uprising-explained-decades-of-corruption-reach-a-tipping-point/) |
+
+Wikipedia text loaded at run time is licensed under [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/).
+
+## Troubleshooting
+
+| Problem | Fix |
+|---|---|
+| `ModuleNotFoundError` (e.g. `langchain_chroma`) | You're in the wrong environment: `conda activate QA` |
+| `GOOGLE_API_KEY not found` | Add the key to `.env` in the project folder |
+| `429 RESOURCE_EXHAUSTED` / `503 UNAVAILABLE` | Gemini quota used up or model overloaded: wait, or try later |
+| `Web: could not download ... (HTTPError)` | The site blocks automated downloads; it is skipped |
+| `429 Too Many Requests` from Wikipedia | Handled automatically (the loader waits and retries) |
+| Notebook sections disappear after editing | VS Code saved an older copy over the file: when it says the file changed on disk, reload instead of overwriting |
+| VS Code: "Import could not be resolved" | Select the interpreter `miniconda3/envs/QA` (command palette → *Python: Select Interpreter*) |

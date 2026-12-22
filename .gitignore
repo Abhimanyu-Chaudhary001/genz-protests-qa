@@ -1,0 +1,6 @@
+# Never commit this file
+.env
+# Vector database (rebuilt from the documents)
+chroma_db/
+# Python cache
+__pycache__/
