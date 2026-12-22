@@ -40,11 +40,11 @@ python -m ipykernel install --user --name qa --display-name "Python (QA)"
 `sentence-transformers` installs PyTorch, and `unstructured[pdf,docx]` is also large, so the install
 takes a few minutes.
 
-**2. Gemini API key.** Create a key in [Google AI Studio](https://aistudio.google.com/apikey) and put it
-in a file named `.env` in the project folder:
+**2. Gemini API key.** Create a key in [Google AI Studio](https://aistudio.google.com/apikey), then copy
+the template and put your key in it:
 
-```
-GOOGLE_API_KEY=your-key-here
+```bash
+cp .env.example .env      # then edit .env:  GOOGLE_API_KEY=your-key-here
 ```
 
 `.env` is listed in `.gitignore`. Never commit it or paste the key anywhere public.

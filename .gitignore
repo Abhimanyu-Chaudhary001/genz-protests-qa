@@ -1,6 +1,28 @@
-# Never commit this file
+# --- Secrets: never commit API keys ---
 .env
-# Vector database (rebuilt from the documents)
+.env.*
+# ...except the template with placeholder values (safe to commit)
+!.env.example
+
+# --- Generated data (rebuilt by the notebook) ---
 chroma_db/
-# Python cache
+
+# --- Python ---
 __pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# --- Jupyter ---
+.ipynb_checkpoints/
+
+# --- macOS ---
+.DS_Store
+
+# --- Editors ---
+.vscode/
+.idea/
+
+# --- Logs ---
+*.log
