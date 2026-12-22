@@ -59,6 +59,19 @@ def load_vector_store(
                   persist_directory=str(persist_directory))
 
 
+SOURCE_FILE_TYPES = {"documents": ["pdf", "txt", "docx"], "wikipedia": ["wikipedia"], "web": ["web"]}
+
+
+def source_filter(sources: list[str]) -> dict | None:
+    """Chroma filter that keeps only chunks from the given sources ("documents", "wikipedia", "web").
+
+    Returns None (no filter) when all sources are allowed.
+    """
+    if set(SOURCE_FILE_TYPES) <= set(sources):
+        return None
+    return {"file_type": {"$in": [t for s in sources for t in SOURCE_FILE_TYPES[s]]}}
+
+
 def print_search_results(store: Chroma, question: str, k: int = 4, width: int = 300) -> None:
     """Print the top-k passages the store retrieves for `question`, with score and source."""
     print(f"Q: {question}")

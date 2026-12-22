@@ -19,7 +19,11 @@ sentence-transformers>=6.3   # free local embedding model (installs PyTorch)
 
 # Agents (Google Gemini; key in .env as GOOGLE_API_KEY)
 google-genai>=3.12
+langchain-google-genai>=4.6
 python-dotenv>=1.2
+
+# Web app (app.py)
+streamlit>=1.69
 
 # Jupyter kernel
 ipykernel

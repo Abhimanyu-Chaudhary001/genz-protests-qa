@@ -20,6 +20,8 @@ question ─► supervisor agent (Gemini)
 | `document_loader.py` | Loads PDF/TXT/DOCX files, Wikipedia articles and web pages; splits text into chunks |
 | `vector_store.py` | Embedding model, Chroma store, and `index_folder()` that keeps the store in sync with a folder |
 | `agents.py` | Supervisor and subagents (Google Gemini) |
+| `rag_chain.py` | Fast mode: a simple RAG chain (LangChain runnables, one Gemini call) |
+| `app.py` | Streamlit chat app (fast, agents or search-only mode) |
 | `check_retrieval.py` | Command-line check that the vector store retrieves relevant passages for a query |
 | `data/genz_docs/` | Source documents (3 PDF, 3 TXT, 3 DOCX) |
 | `chroma_db/` | The vector database (created on first run; not committed) |
@@ -52,6 +54,26 @@ cp .env.example .env      # then edit .env:  GOOGLE_API_KEY=your-key-here
 **3. Optional:** `brew install libmagic` silences an `unstructured` warning about file-type detection.
 
 ## Usage
+
+### Web app (Streamlit)
+
+```bash
+conda activate QA
+streamlit run app.py
+```
+
+This opens a chat page in your browser (http://localhost:8501). In the sidebar:
+
+- **Mode:**
+  - *Fast (1 Gemini call)* (default): searches the vector store once and asks Gemini once. A few seconds.
+  - *Agents (Gemini)* plans several searches, including live Wikipedia and web lookups, and shows each
+    agent step live. Slower (1–5 minutes) but more thorough.
+  - *Search only (no LLM)* instantly shows the closest passages from the vector store, with no API key
+    and no quota used.
+- **Sources:** tick documents, Wikipedia and/or web search.
+
+On startup the app loads any new or changed files from `data/genz_docs/` into the vector store.
+Wikipedia and web chunks appear in search-only mode only after notebook section 4–5 has added them.
 
 ### Notebook
 
@@ -129,6 +151,28 @@ and web).
   load.
 - **No duplicates:** `upsert_chunks()` gives chunks stable ids (`<source>::0`, `<source>::1`, ...), so
   re-adding a Wikipedia article or web page replaces the old copy.
+
+### Fast mode (RAG chain)
+
+`rag_chain.py` builds a plain LangChain chain out of runnables:
+
+```
+question ─► retriever (top k chunks from Chroma) ─► prompt ─► Gemini ─► answer
+```
+
+The question itself is the search query, the closest chunks are pasted into the prompt as numbered
+passages, and Gemini answers once, citing them as [1], [2]… It only sees what is already in the vector
+store, and it can't search again if the first search misses.
+
+```python
+from rag_chain import build_rag_chain
+
+chain = build_rag_chain(vector_store, k=6, sources=["documents", "wikipedia", "web"])
+result = chain.invoke("How many students were killed?")
+print(result["answer"])        # result["docs"] holds the chunks it used
+```
+
+Or from the terminal: `python rag_chain.py "your question"`.
 
 ### Agents
 
