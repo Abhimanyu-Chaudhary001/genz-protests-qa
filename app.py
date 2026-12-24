@@ -12,8 +12,10 @@ from pathlib import Path
 
 import streamlit as st
 
+from langchain_core.chat_history import InMemoryChatMessageHistory
+
 from agents import SOURCES, GenZQAAgents
-from rag_chain import build_rag_chain, doc_label
+from rag_chain import build_chat_rag_chain, doc_label
 from vector_store import get_embeddings, index_folder, load_vector_store, source_filter
 
 ROOT = Path(__file__).parent
@@ -44,6 +46,33 @@ def source_label(metadata: dict) -> str:
     return label
 
 
+def get_history(_session_id: str = "") -> InMemoryChatMessageHistory:
+    """This browser session's ChatMessageHistory: the questions and written answers (no sources list)
+    that every mode uses for follow-ups. Search-only results and errors are not added to it."""
+    if "chat_history" not in st.session_state:
+        st.session_state.chat_history = InMemoryChatMessageHistory()
+    return st.session_state.chat_history
+
+
+def history_as_dicts() -> list[dict]:
+    """The ChatMessageHistory as [{"role": "user" | "assistant", "content"}] for the agents."""
+    return [{"role": "user" if m.type == "human" else "assistant", "content": m.content}
+            for m in get_history().messages]
+
+
+def search_with_history(store, question: str, previous: str | None, k: int, where: dict | None):
+    """Search-only mode, chat-style without an LLM: also search for the previous question plus this one,
+    so follow-ups like "and in Kenya?" find the right topic, and keep the best k passages."""
+    queries = [question] + ([f"{previous} {question}"] if previous else [])
+    best = {}
+    for query in queries:
+        for doc, score in store.similarity_search_with_relevance_scores(query, k=k, filter=where):
+            key = (doc.metadata.get("source"), doc.metadata.get("page"), doc.page_content[:200])
+            if key not in best or score > best[key][1]:
+                best[key] = (doc, score)
+    return sorted(best.values(), key=lambda pair: -pair[1])[:k], queries
+
+
 store = get_store()
 has_key = bool(os.getenv("GOOGLE_API_KEY"))  # agents.py loads .env on import
 
@@ -70,11 +99,13 @@ with st.sidebar:
         st.warning("No GOOGLE_API_KEY found in .env, so Fast and Agents are off. Search only still works.")
     if st.button("Clear chat"):
         st.session_state.messages = []
+        get_history().clear()
 
 # ---------- chat ----------
 st.title("📚 Gen Z Protests Q&A")
 st.caption("Ask about the Gen Z protests and youth uprisings (Nepal 2025, Kenya, Bangladesh, Madagascar, "
-           "Morocco, Indonesia…). Each question is answered on its own; earlier messages aren't used as context.")
+           "Morocco, Indonesia…). Follow-up questions work: every mode uses the last 3 questions and answers. "
+           "Use *Clear chat* to start a new topic.")
 
 if "messages" not in st.session_state:
     st.session_state.messages = []
@@ -88,6 +119,7 @@ for msg in st.session_state.messages:
 
 question = st.chat_input("e.g. How many students were killed in the Nepal Gen Z protests?")
 if question:
+    previous_question = next((m["content"] for m in reversed(st.session_state.messages) if m["role"] == "user"), None)
     st.session_state.messages.append({"role": "user", "content": question})
     with st.chat_message("user"):
         st.markdown(question)
@@ -100,7 +132,9 @@ if question:
 
         elif mode == SEARCH:
             # Same filter as the agents: leave out Wikipedia/web chunks when that source is unticked.
-            results = store.similarity_search_with_relevance_scores(question, k=k, filter=source_filter(sources))
+            results, queries = search_with_history(store, question, previous_question, k, source_filter(sources))
+            if len(queries) > 1:
+                st.caption(f"Also searched for: *{queries[1]}*")
             if not results:
                 answer = "No passages found."
             else:
@@ -118,7 +152,17 @@ if question:
         elif mode == FAST:
             try:
                 with st.spinner("Searching and asking Gemini…"):
-                    result = build_rag_chain(store, k=k, sources=sources).invoke(question)
+                    # RunnableWithMessageHistory loads get_history() into the prompt, then saves this Q&A to it.
+                    result = build_chat_rag_chain(store, k=k, sources=sources, get_history=get_history).invoke(
+                        {"question": question}, config={"configurable": {"session_id": "streamlit"}})
+                notes = []
+                if len(get_history().messages) > 2:  # this Q&A was just saved; was there history before it?
+                    notes.append("used chat history" if result["used_history"] else "chat history not needed")
+                if result["search_query"] != question:
+                    notes.append(f"searched for: *{result['search_query']}*")
+                if notes:
+                    text = " · ".join(notes)
+                    st.caption(text[0].upper() + text[1:])
                 answer = result["answer"] + "\n\n**Sources**\n" + "\n".join(
                     f"{i}. {doc_label(d)}" for i, d in enumerate(result["docs"], 1))
             except Exception as e:  # every model busy, quota, invalid key…
@@ -127,6 +171,7 @@ if question:
             st.markdown(answer)
 
         else:
+            had_history, used_history = bool(get_history().messages), None
             with st.status("Agents are working…", expanded=show_steps) as status:
                 def log(line: str) -> None:
                     steps.append(line)
@@ -135,12 +180,18 @@ if question:
 
                 try:
                     agents = GenZQAAgents(store, sources=sources, verbose=True, log=log)
-                    answer = agents.ask(question)
+                    answer = agents.ask(question, chat_history=history_as_dicts())
+                    used_history = agents.used_history
+                    get_history().add_user_message(question)
+                    get_history().add_ai_message(answer)
                     status.update(label=f"Done ({len(steps)} steps)", state="complete", expanded=False)
                 except Exception as e:  # quota exhausted, every model busy, invalid key…
                     answer = (f"The agents failed: `{e.__class__.__name__}: {str(e)[:300]}`\n\n"
                               "If this is a quota error (429), wait and try again, or use *Search only*.")
                     status.update(label="Failed", state="error", expanded=True)
+            if had_history and used_history is not None:
+                st.caption("Supervisor read the chat history" if used_history
+                           else "Supervisor didn't need the chat history")
             st.markdown(answer)
 
     st.session_state.messages.append({"role": "assistant", "content": answer, "steps": steps})

@@ -4,6 +4,10 @@ A question-answering system about the Gen Z protests and youth uprisings (Nepal 
 Madagascar, Morocco, Indonesia and others). It answers from a library of reports, Wikipedia and live web
 search, and cites the source of each fact.
 
+![The Streamlit app answering "who is sushila karki" in Fast mode, with numbered sources](docs/app-screenshot.png)
+
+*The web app (`streamlit run app.py`) in Fast mode: one search, one Gemini call, cited sources.*
+
 ```
 question ─► supervisor agent (Gemini)
                ├─► documents_agent ─► search_documents ─► Chroma vector store (your files + Wikipedia + web)
@@ -22,6 +26,7 @@ question ─► supervisor agent (Gemini)
 | `agents.py` | Supervisor and subagents (Google Gemini) |
 | `rag_chain.py` | Fast mode: a simple RAG chain (LangChain runnables, one Gemini call) |
 | `app.py` | Streamlit chat app (fast, agents or search-only mode) |
+| `docs/` | Screenshot used in this README |
 | `check_retrieval.py` | Command-line check that the vector store retrieves relevant passages for a query |
 | `data/genz_docs/` | Source documents (3 PDF, 3 TXT, 3 DOCX) |
 | `chroma_db/` | The vector database (created on first run; not committed) |
@@ -71,6 +76,26 @@ This opens a chat page in your browser (http://localhost:8501). In the sidebar:
   - *Search only (no LLM)* instantly shows the closest passages from the vector store, with no API key
     and no quota used.
 - **Sources:** tick documents, Wikipedia and/or web search.
+
+**Follow-up questions** work in every mode (for example "How many students were killed in Nepal?" then
+"Who was blamed?"). Each mode uses the last 3 questions and answers:
+
+| Mode | How it uses the earlier messages |
+|---|---|
+| Fast | Gemini first rewrites the follow-up into a full question for the search (shown as *Searched for*), then answers with the chat in the prompt. One extra Gemini call. |
+| Agents | The supervisor calls its `get_chat_history` tool when needed, then writes complete questions for the subagents. |
+| Search only | No LLM: it also searches for the previous question plus the new one, and keeps the best passages. |
+
+Use **Clear chat** to start a new topic.
+
+**History only when needed.**
+
+- *Agents:* the supervisor decides. It has a `get_chat_history` tool and calls it only when the question
+  looks like a follow-up; otherwise no history is sent. The app shows whether it read the history.
+- *Fast:* there is no supervisor, so before a follow-up one short Gemini call sees only the previous and
+  the new question (not the long answers) and replies YES or NO. With NO, the question is answered on its
+  own (no history, no rewrite call). If the check fails, the history is sent to be safe. The prompt is
+  `HISTORY_CHECK_PROMPT` in `rag_chain.py`.
 
 On startup the app loads any new or changed files from `data/genz_docs/` into the vector store.
 Wikipedia and web chunks appear in search-only mode only after notebook section 4–5 has added them.
@@ -154,25 +179,46 @@ and web).
 
 ### Fast mode (RAG chain)
 
-`rag_chain.py` builds a plain LangChain chain out of runnables:
+`rag_chain.py` builds a chat-based LangChain chain out of runnables:
 
 ```
-question ─► retriever (top k chunks from Chroma) ─► prompt ─► Gemini ─► answer
+question + chat history
+   ─► rewrite the follow-up into a full question (Gemini; skipped when there is no history)
+   ─► retriever (top k chunks from Chroma)
+   ─► chat prompt (instructions + passages, earlier messages, new question)
+   ─► Gemini ─► answer
 ```
 
-The question itself is the search query, the closest chunks are pasted into the prompt as numbered
-passages, and Gemini answers once, citing them as [1], [2]… It only sees what is already in the vector
-store, and it can't search again if the first search misses.
+The closest chunks are pasted into the prompt as numbered passages, and Gemini answers citing them as
+[1], [2]… It only sees what is already in the vector store, and it can't search again if the first
+search misses.
+
+`build_chat_rag_chain` wraps the chain in `RunnableWithMessageHistory`, so a `ChatMessageHistory`
+(`InMemoryChatMessageHistory`, one per `session_id`) remembers the conversation for you: before each
+call it puts the history into the prompt, and afterwards it saves the question and answer.
 
 ```python
-from rag_chain import build_rag_chain
+from rag_chain import build_chat_rag_chain, get_session_history
 
-chain = build_rag_chain(vector_store, k=6, sources=["documents", "wikipedia", "web"])
-result = chain.invoke("How many students were killed?")
-print(result["answer"])        # result["docs"] holds the chunks it used
+chat = build_chat_rag_chain(vector_store, k=6, sources=["documents", "wikipedia", "web"])
+config = {"configurable": {"session_id": "me"}}
+chat.invoke({"question": "How many students were killed in Nepal?"}, config=config)
+follow = chat.invoke({"question": "Who was blamed?"}, config=config)   # remembers the first answer
+print(follow["search_query"])  # the rewritten question used for the search
+print(follow["answer"])        # follow["docs"] holds the chunks it used
+get_session_history("me").messages  # the saved conversation
 ```
 
-Or from the terminal: `python rag_chain.py "your question"`.
+`build_rag_chain` is the same chain without memory; pass `{"question", "chat_history": [messages]}` yourself.
+In the app, every mode shares one `InMemoryChatMessageHistory` per browser tab, and *Clear chat* empties it.
+
+Note: LangChain 1.6+ marks `InMemoryChatMessageHistory` and `RunnableWithMessageHistory` as deprecated
+(to be removed in LangChain 2.0) in favour of LangGraph persistence. They still work in this version.
+
+Or chat in the terminal: `python rag_chain.py` (an empty line quits).
+
+The agents take the history as plain dicts:
+`agents.ask("Who was blamed?", chat_history=[{"role": "user", "content": ...}, {"role": "assistant", "content": ...}])`.
 
 ### Agents
 
@@ -203,6 +249,15 @@ once a model works, later calls start with it.
 | Wikipedia articles / web queries to preload | `document_loader.GENZ_WIKI_TITLES`, `GENZ_WEB_QUERIES` | 6 articles, 2 queries |
 
 If you change the embedding model or the chunk settings, delete `chroma_db/` and rebuild the store.
+
+### LangSmith tracing (optional)
+
+With `LANGSMITH_TRACING=true`, `LANGSMITH_API_KEY` and `LANGSMITH_ENDPOINT` set (in `.env` or your shell),
+every question is recorded at https://smith.langchain.com in the project `LANGSMITH_PROJECT`
+(`genz-protests-qa`): Fast mode as `fast_rag_chain`, Agents mode as `GenZQAAgents.ask` with the
+supervisor, subagents, tool calls and Gemini calls nested inside. Use the API address of your
+LangSmith region (shown in LangSmith's settings); a key used on the wrong region gets "403 Forbidden".
+Tracing sends questions, retrieved passages and answers to LangSmith; set `LANGSMITH_TRACING=false` to stop.
 
 ## Known limitations
 

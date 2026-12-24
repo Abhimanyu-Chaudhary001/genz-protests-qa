@@ -20,6 +20,7 @@ from google import genai
 from google.genai import errors, types
 from langchain_chroma import Chroma
 from langchain_core.documents import Document
+from langsmith import traceable, wrappers
 
 from document_loader import load_web_pages, load_wikipedia, search_web, search_wikipedia
 from vector_store import source_filter
@@ -29,6 +30,8 @@ load_dotenv(Path(__file__).with_name(".env"))
 # Tried in order: if a model is overloaded (503) or rate-limited (429), the next one is used.
 MODELS = ["gemini-3.5-flash", "gemini-3.8-flash", "gemini-3.5-flash-lite"]
 MAX_TOOL_CALLS = {"supervisor": 6, "subagent": 8}
+MAX_HISTORY_MESSAGES = 6  # get_chat_history gives the supervisor the last 3 question/answer pairs
+
 
 
 def _cite(doc: Document) -> str:
@@ -58,7 +61,14 @@ to the specialist subagents below and combine what they report. These are your o
 
 {subagents}
 
-Ask a subagent a specific, self-contained question. Ask several when the question needs it, but not for \
+You don't see earlier messages unless you ask. If the question may be a follow-up (it uses words like \
+"it", "they", "them", "that", "there"; says "what about…", "and in…", "why?"; lacks a subject, like \
+"How many died?"; or asks to expand an earlier answer), first call get_chat_history to see the \
+conversation. Don't call it for questions that are complete on their own.
+
+Ask a subagent a specific, self-contained question. Subagents never see the conversation, so for a \
+follow-up spell out what it refers to (e.g. "Who resigned because of the 2025 Nepal Gen Z protests?"). \
+Ask several when the question needs it, but not for \
 simple questions that one source answers well.
 
 In your final answer: be direct and factual; say where each key fact comes from (file name and page, \
@@ -84,7 +94,9 @@ class GenZQAAgents:
     Usage:
         agents = GenZQAAgents(vector_store)                         # all three subagents
         agents = GenZQAAgents(vector_store, sources=["documents"])  # documents only: no Wikipedia, no web
-        print(agents.ask("Why did the Nepal protests start?"))
+        answer = agents.ask("Why did the Nepal protests start?")
+        agents.ask("Who resigned?", chat_history=[{"role": "user", "content": "Why did the Nepal protests start?"},
+                                                  {"role": "assistant", "content": answer}])
     """
 
     def __init__(self, vector_store: Chroma, client: genai.Client | None = None,
@@ -99,6 +111,9 @@ class GenZQAAgents:
         # The SDK retries temporary errors (overload, rate limits) a few times with backoff.
         self.client = client or genai.Client(http_options=types.HttpOptions(
             retry_options=types.HttpRetryOptions(attempts=4)))
+        # LangSmith: record each Gemini call (only sends anything when LANGSMITH_TRACING=true in .env).
+        if os.getenv("LANGSMITH_TRACING", "").lower() == "true":
+            self.client = wrappers.wrap_gemini(self.client)
         self.models = list(models)
         self.verbose = verbose
         self.log = log  # where step messages go when verbose (print by default; the Streamlit app shows them)
@@ -109,32 +124,42 @@ class GenZQAAgents:
         # The supervisor only gets (and only hears about) the enabled subagents.
         self.supervisor_tools = [self._logged("supervisor", f) for f in self._make_subagent_tools()
                                  if f.__name__.removesuffix("_agent") in self.sources]
+        self.get_chat_history_tool = self._logged("supervisor", self._make_get_chat_history())
+        self._chat_history: list[dict] = []
+        self.used_history = False
         self.supervisor_prompt = SUPERVISOR_PROMPT.format(
             subagents="\n".join(SUBAGENT_DESCRIPTIONS[s] for s in self.sources))
 
     # ----- running one agent -----
 
     def _logged(self, agent: str, fn):
-        """Wrap a tool so each call is printed (in verbose mode). Keeps its signature and docstring."""
+        """Wrap a tool so each call is printed (in verbose mode) and traced in LangSmith.
+        Keeps its signature and docstring (Gemini reads them to know how to call the tool)."""
+        traced = traceable(run_type="tool", name=fn.__name__)(fn)
+
         @functools.wraps(fn)
         def wrapper(*args, **kwargs):
             if self.verbose:
                 shown = ", ".join([repr(a) for a in args] + [f"{k}={v!r}" for k, v in kwargs.items()])
                 self.log(f"[{agent}]   -> {fn.__name__}({shown})")
             try:
-                return fn(*args, **kwargs)
+                return traced(*args, **kwargs)
             except Exception as e:  # report the failure to the model instead of crashing the run
                 return f"Error: {fn.__name__} failed ({e.__class__.__name__}: {e})"
         return wrapper
 
     def _run(self, name: str, system: str, tools: list, question: str, max_calls: int) -> str:
         """Run one agent until it answers, trying the next model if one is overloaded."""
+        return traceable(run_type="chain", name=name)(self._run_agent)(name, system, tools, question, max_calls)
+
+    def _run_agent(self, name: str, system: str, tools: list, question: str, max_calls: int) -> str:
         if self.verbose:
             self.log(f"[{name}] {question}")
         config = types.GenerateContentConfig(
-            system_instruction=system,
-            tools=tools,
-            automatic_function_calling=types.AutomaticFunctionCallingConfig(maximum_remote_calls=max_calls),
+            system_instruction=system or None,
+            tools=tools or None,
+            automatic_function_calling=types.AutomaticFunctionCallingConfig(maximum_remote_calls=max_calls)
+            if tools else None,
         )
         last_error = None
         for model in list(self.models):
@@ -155,10 +180,33 @@ class GenZQAAgents:
             return text or f"{name} stopped without a text answer."
         raise RuntimeError(f"All models unavailable for {name}: {last_error}")
 
-    def ask(self, question: str) -> str:
-        """Answer a question: the supervisor delegates to subagents and writes the final answer."""
-        return self._run("supervisor", self.supervisor_prompt, self.supervisor_tools, question,
-                         MAX_TOOL_CALLS["supervisor"])
+    @traceable(run_type="chain", name="GenZQAAgents.ask")
+    def ask(self, question: str, chat_history: list[dict] | None = None) -> str:
+        """Answer a question: the supervisor delegates to subagents and writes the final answer.
+
+        chat_history: earlier messages as [{"role": "user" | "assistant", "content": "..."}], so
+        follow-up questions work. The supervisor reads it only if it calls its get_chat_history tool;
+        subagents never see it. Afterwards self.used_history says whether it was read.
+        """
+        # The supervisor decides: the history is only read if it calls get_chat_history.
+        self._chat_history = (chat_history or [])[-MAX_HISTORY_MESSAGES:]
+        self.used_history = False
+        tools = self.supervisor_tools + ([self.get_chat_history_tool] if self._chat_history else [])
+        answer = self._run("supervisor", self.supervisor_prompt, tools, question, MAX_TOOL_CALLS["supervisor"])
+        if self.verbose and self._chat_history and not self.used_history:
+            self.log("[supervisor]   (chat history not needed)")
+        return answer
+
+    def _make_get_chat_history(self):
+        def get_chat_history() -> str:
+            """Return the earlier messages of this conversation (the last few questions and answers).
+            Call it only when the question may refer to them, e.g. "it", "they", "what about…"."""
+            self.used_history = True
+            if not self._chat_history:
+                return "No earlier messages."
+            return "\n\n".join(f"{'User' if m['role'] == 'user' else 'Assistant'}: {m['content']}"
+                               for m in self._chat_history)
+        return get_chat_history
 
     # ----- supervisor's tools: the subagents -----
 
