@@ -145,8 +145,10 @@ def load_wikipedia(titles: str | list[str], lang: str = "en") -> list[Document]:
         if page.get("missing") or not page.get("extract", "").strip():
             print(f"Wikipedia: no article found for {title!r}, skipped")
             continue
-        # Turn "== Heading ==" markup into blank-line-separated headings.
-        text = re.sub(r"\n*=+ *(.+?) *=+\n*", r"\n\n\1\n", page["extract"]).strip()
+        # Turn "== Heading ==" markup into markdown headings ("## Heading"), so the hierarchy
+        # chunking strategy can see the article's sections.
+        text = re.sub(r"\n*(=+) *(.+?) *=+\n*",
+                      lambda m: f"\n\n{'#' * len(m.group(1))} {m.group(2)}\n\n", page["extract"]).strip()
         docs.append(_make_doc(text, page["title"], "wikipedia", title=page["title"], url=page["fullurl"]))
         time.sleep(1)  # be polite to Wikipedia between articles
     return docs
@@ -174,7 +176,9 @@ def _load_web_page(url: str) -> list[Document]:
     resp.raise_for_status()
     if "pdf" in resp.headers.get("Content-Type", "") or url.lower().endswith(".pdf"):
         return _pdf_pages(io.BytesIO(resp.content), url, "web", url=url)
-    text = trafilatura.extract(resp.text, url=url, include_comments=False, include_tables=True)
+    # Markdown output keeps the page's headings ("## ..."), which the hierarchy chunking uses.
+    text = trafilatura.extract(resp.text, url=url, include_comments=False, include_tables=True,
+                               output_format="markdown")
     if not text:
         return []
     meta = trafilatura.extract_metadata(resp.text, default_url=url)

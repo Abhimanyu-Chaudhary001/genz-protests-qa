@@ -40,6 +40,7 @@ from langchain_core.runnables.history import RunnableWithMessageHistory
 from langchain_google_genai import ChatGoogleGenerativeAI
 
 from agents import MODELS, SOURCES  # same Gemini models (tried in order) and source names as the agents
+from chunking import chunk_label
 from vector_store import source_filter
 
 load_dotenv(Path(__file__).with_name(".env"))
@@ -98,13 +99,7 @@ RAG_PROMPT = ChatPromptTemplate.from_messages([
 
 def doc_label(doc: Document) -> str:
     """Source label for a chunk, e.g. 'amnesty.pdf, page 4' or 'Wikipedia: ... (url)'."""
-    m = doc.metadata
-    label = m.get("source", "unknown")
-    if "page" in m:
-        label += f", page {m['page']}"
-    if m.get("url") and m["url"] != m.get("source"):
-        label += f" ({m['url']})"
-    return label
+    return chunk_label(doc.metadata)
 
 
 def format_docs(docs: list[Document]) -> str:

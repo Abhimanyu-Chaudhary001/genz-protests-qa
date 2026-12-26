@@ -16,6 +16,7 @@ from langchain_core.chat_history import InMemoryChatMessageHistory
 
 from agents import SOURCES, GenZQAAgents
 from rag_chain import build_chat_rag_chain, doc_label
+from chunking import DEFAULT_STRATEGY, STRATEGIES, chunk_label
 from vector_store import get_embeddings, index_folder, load_vector_store, source_filter
 
 ROOT = Path(__file__).parent
@@ -27,11 +28,17 @@ SOURCE_LABELS = {"documents": "Documents (your files)", "wikipedia": "Wikipedia"
 st.set_page_config(page_title="Gen Z Protests Q&A", page_icon="📚", layout="wide")
 
 
-@st.cache_resource(show_spinner="Loading the embedding model and vector store…")
-def get_store():
-    """Open the Chroma store once per server and bring it up to date with the documents folder."""
-    store = load_vector_store(get_embeddings(), persist_directory=DB_DIR)
-    index_folder(store, DOCS_DIR, verbose=False)  # fast when nothing changed
+@st.cache_resource(show_spinner="Loading the embedding model…")
+def embeddings():
+    return get_embeddings()
+
+
+@st.cache_resource(show_spinner="Loading the vector store…")
+def get_store(strategy: str = DEFAULT_STRATEGY):
+    """Open the Chroma collection for one chunking strategy (once per server) and bring it up to date
+    with the documents folder. Each strategy has its own collection, so switching needs no re-indexing."""
+    store = load_vector_store(embeddings(), persist_directory=DB_DIR, strategy=strategy)
+    index_folder(store, DOCS_DIR, verbose=False, strategy=strategy)  # fast when nothing changed
     return store
 
 
@@ -40,10 +47,7 @@ def chunk_counts(store) -> Counter:
 
 
 def source_label(metadata: dict) -> str:
-    label = metadata.get("source", "unknown")
-    if "page" in metadata:
-        label += f", page {metadata['page']}"
-    return label
+    return chunk_label(metadata)
 
 
 def get_history(_session_id: str = "") -> InMemoryChatMessageHistory:
@@ -73,7 +77,6 @@ def search_with_history(store, question: str, previous: str | None, k: int, wher
     return sorted(best.values(), key=lambda pair: -pair[1])[:k], queries
 
 
-store = get_store()
 has_key = bool(os.getenv("GOOGLE_API_KEY"))  # agents.py loads .env on import
 
 # ---------- sidebar ----------
@@ -87,6 +90,12 @@ with st.sidebar:
              "Agents: Gemini plans several searches, incl. live Wikipedia/web (slower, 1-5 min). "
              "Search only: the closest passages, no LLM, no API key needed.",
     )
+    strategy = st.segmented_control(
+        "Chunking", list(STRATEGIES), default=DEFAULT_STRATEGY, format_func=lambda s: STRATEGIES[s],
+        help="By size: pieces of about 1000 characters. "
+             "By document structure: whole paragraphs kept under their heading.",
+    ) or DEFAULT_STRATEGY  # clicking the selected option again clears it
+    store = get_store(strategy)
     st.subheader("Sources")
     sources = [s for s in SOURCES if st.checkbox(SOURCE_LABELS[s], value=True, key=f"src_{s}")]
     k = st.slider("Passages to use (fast / search only)", 1, 10, 6)

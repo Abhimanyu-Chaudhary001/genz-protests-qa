@@ -22,13 +22,14 @@ question ─► supervisor agent (Gemini)
 |---|---|
 | `QA.ipynb` | Main notebook: load data, build the vector store, create the agents, ask questions |
 | `document_loader.py` | Loads PDF/TXT/DOCX files, Wikipedia articles and web pages; splits text into chunks |
+| `chunking.py` | The two chunking strategies: by size and by document structure |
 | `vector_store.py` | Embedding model, Chroma store, and `index_folder()` that keeps the store in sync with a folder |
 | `agents.py` | Supervisor and subagents (Google Gemini) |
 | `rag_chain.py` | Fast mode: a simple RAG chain (LangChain runnables, one Gemini call) |
 | `app.py` | Streamlit chat app (fast, agents or search-only mode) |
 | `docs/` | Screenshot used in this README |
 | `check_retrieval.py` | Command-line check that the vector store retrieves relevant passages for a query |
-| `data/genz_docs/` | Source documents (3 PDF, 3 TXT, 3 DOCX) |
+| `data/genz_docs/` | Source documents (5 PDF, 5 TXT, 5 DOCX): Nepal, Kenya, Bangladesh, Madagascar, Morocco, Indonesia and global overviews |
 | `chroma_db/` | The vector database (created on first run; not committed) |
 | `.env` | Your Gemini API key (not committed) |
 | `requirements.txt` | Python packages |
@@ -98,7 +99,11 @@ Use **Clear chat** to start a new topic.
   `HISTORY_CHECK_PROMPT` in `rag_chain.py`.
 
 On startup the app loads any new or changed files from `data/genz_docs/` into the vector store.
-Wikipedia and web chunks appear in search-only mode only after notebook section 4–5 has added them.
+Wikipedia and web chunks appear in search-only mode only after notebook section 4–5 (or
+`python vector_store.py --strategy both --online`) has added them.
+
+The **Chunking** switch in the sidebar picks how the text was cut into pieces (see
+[Chunking](#chunking)). Each choice has its own Chroma collection, so switching is instant.
 
 ### Notebook
 
@@ -160,10 +165,30 @@ relevant is found and 1 if not, so it can be used in automated tests.
 | Wikipedia | Wikipedia's official API returns the article as plain text (no scraping) | `document_loader.load_wikipedia()` |
 | Web | DuckDuckGo search via the unofficial `ddgs` library; pages downloaded with `requests` and the main text extracted with `trafilatura` (scraping) | `document_loader.load_web_search()` |
 
-Text is split with LangChain's `RecursiveCharacterTextSplitter` into chunks of 1000 characters with 200
-characters of overlap. Chunks under 100 characters, such as stray headings, are dropped. Every chunk keeps
-its `source` (file name, article title or page title), `file_type`, and `page` (PDFs) or `url` (Wikipedia
-and web).
+### Chunking
+
+Two strategies, in `chunking.py`. Each has its own Chroma collection.
+
+| Strategy | How it cuts | Collection | Chunks (files + 6 articles + web) |
+|---|---|---|---|
+| **By size** (default) | `RecursiveCharacterTextSplitter`: pieces of 1000 characters with 200 overlap; pieces under 100 characters dropped | `genz_docs` | 830 |
+| **By document structure** | Keeps whole paragraphs under their heading, up to 1500 characters; short sections are merged; each chunk starts with its heading path | `genz_docs_hierarchy` | 546 |
+
+For structure, headings come from:
+- files: `unstructured` elements (`Title`, and numbered upper-case lines such as `3. BACKGROUND`); headers, footers and page numbers are dropped
+- Wikipedia: `== Section ==` turned into markdown headings
+- web pages: markdown from `trafilatura`
+
+Every chunk keeps its `source`, `file_type`, `chunking`, and `page` (PDFs) or `url` (Wikipedia and web).
+Structure chunks also keep `section` (e.g. `Report > 3. BACKGROUND`) and `page_end`, so citations show the
+section: `nepal_amnesty_briefing_dec2025.pdf, page 6 (3. BACKGROUND)`.
+
+Build or update the stores from the command line:
+
+```bash
+python vector_store.py --strategy both            # files only
+python vector_store.py --strategy both --online   # also Wikipedia and web
+```
 
 ### Vector store
 
@@ -244,8 +269,10 @@ once a model works, later calls start with it.
 | Gemini models (in order of preference) | `agents.MODELS` | `gemini-3.5-flash`, `gemini-3.8-flash`, `gemini-3.5-flash-lite` |
 | Tool calls per agent turn | `agents.MAX_TOOL_CALLS` | supervisor 6, subagent 8 |
 | Embedding model | `vector_store.EMBEDDING_MODEL` | `BAAI/bge-small-en-v1.5` |
-| Store location / collection | `vector_store.DEFAULT_DIR`, `DEFAULT_COLLECTION` | `chroma_db`, `genz_docs` |
-| Chunk size / overlap | `chunk_size`, `chunk_overlap` arguments | 1000 / 200 characters |
+| Store location / collections | `vector_store.DEFAULT_DIR`, `COLLECTIONS` | `chroma_db`; `genz_docs` (size), `genz_docs_hierarchy` (structure) |
+| Chunking strategy | `strategy` argument, `chunking.DEFAULT_STRATEGY` | `size` |
+| Chunk size / overlap (by size) | `chunk_size`, `chunk_overlap` arguments | 1000 / 200 characters |
+| Max chunk / merge short sections (by structure) | `chunking.chunk_blocks(max_chars, combine_under)` | 1500 / 300 characters |
 | Wikipedia articles / web queries to preload | `document_loader.GENZ_WIKI_TITLES`, `GENZ_WEB_QUERIES` | 6 articles, 2 queries |
 
 If you change the embedding model or the chunk settings, delete `chroma_db/` and rebuild the store.
@@ -272,7 +299,9 @@ Tracing sends questions, retrieved passages and answers to LangSmith; set `LANGS
   Harvard analysis is both a `.docx` file and a web page), which takes up two search results.
 - **Citations:** the agents usually cite correctly but can make mistakes, such as a page number for a
   text file. Check important facts against the source.
-- **Chunk boundaries:** a sentence can be split across two chunks, separating a number from its context.
+- **Chunk boundaries:** with *by size*, a sentence can be split across two chunks, separating a number
+  from its context. *By structure* avoids that but depends on headings: in some PDFs table cells (e.g.
+  a glossary) are read as headings.
 - **`langchain-community`** (needed for `DirectoryLoader`) is no longer actively maintained and shows a
   deprecation warning.
 
@@ -280,8 +309,9 @@ Tracing sends questions, retrieved passages and answers to LangSmith; set `LANGS
 
 The files in `data/genz_docs/` are copies of work by the organizations below. They are included only for
 research and educational use. Copyright stays with the original authors and publishers; read and cite
-the originals. The `.txt` files are web pages saved as plain text. The `.docx` files are article text
-copied from the web pages listed, with menus and captions removed. If you are a rights holder and want a
+the originals. The `.txt` files are web pages saved as plain text. Most `.docx` files are article text
+copied from the web pages listed, with menus and captions removed; `kenya_lo_finance_bill_brief.docx` is the
+original Word file. If you are a rights holder and want a
 file removed, please open an issue.
 
 | File | Source |
@@ -295,6 +325,12 @@ file removed, please open an issue.
 | `nepal_harvard_three_part_analysis.docx` | Harvard T.H. Chan School of Public Health, Atrocity Prevention Lab, *The 2025 Gen Z Uprising in Nepal: A Three-Part Analysis* (Part 1): [hsph.harvard.edu](https://hsph.harvard.edu/atrocity-prevention-lab/news/the-2025-gen-z-uprising-in-nepal-a-three-part-analysis) |
 | `nepal_hrw_world_report_2026.docx` | Human Rights Watch, *World Report 2026: Nepal*: [hrw.org](https://www.hrw.org/world-report/2026/country-chapters/nepal) |
 | `nepal_globalvoices_explained.docx` | Supriya Thapa, *Nepal's youth uprising explained: Decades of corruption reach a tipping point*, Global Voices (Oct 2025): [globalvoices.org](https://globalvoices.org/2025/10/14/nepals-youth-uprising-explained-decades-of-corruption-reach-a-tipping-point/) |
+| `kenya_afsc_genz_uprising_brief.pdf` | American Friends Service Committee, *GenZ Uprising in Kenya*, policy brief (Nov 2025): [afsc.org](https://afsc.org/sites/default/files/2025-12/genz-uprising-in-kenya.pdf) |
+| `indonesia_iseas_meme_generation_2026.pdf` | Yatun Sastramidjaja, *Meme Generation Fights Militarization: Youth Protest in Prabowo's Indonesia*, Trends in Southeast Asia 21/2026, ISEAS – Yusof Ishak Institute: [iseas.edu.sg](https://www.iseas.edu.sg/wp-content/uploads/2026/08/TRS21_26.pdf) |
+| `morocco_carnegie_genz212_uprising.txt` | Yasmine Zarhloule, *Understanding Morocco's GenZ Uprising*, Carnegie Middle East Center, Diwan (Oct 2025): [carnegieendowment.org](https://carnegieendowment.org/middle-east/diwan/2025/10/moroccos-genz-uprising?lang=en) |
+| `madagascar_swp_genz_regime_change.txt` | SWP Berlin, *Gen Z, Digital Activism, and Regime Change in Madagascar*, MTA Spotlight 61 (Oct 2025): [swp-berlin.org](https://www.swp-berlin.org/en/publication/mta-spotlight-61-gen-z-digital-activism-and-regime-change-in-madagascar) |
+| `kenya_lo_finance_bill_brief.docx` | *Gen Z led rejection of Finance Bill 2024 in Kenya*, brief published by LO Norway (Norwegian Confederation of Trade Unions): [lo.no](https://www.lo.no/globalassets/internasjonalt/solidaritetsarbeid/brief-nationwide-demonstrations-kenya-reuben.docx) |
+| `bangladesh_prothomalo_ohchr_report.docx` | Prothom Alo English, *UN finds serious human rights violations against Sheikh Hasina*, on the OHCHR fact-finding report on the July–August 2024 protests (Feb 2025): [en.prothomalo.com](https://en.prothomalo.com/bangladesh/bvzm78ndap) |
 
 Wikipedia text loaded at run time is licensed under [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/).
 

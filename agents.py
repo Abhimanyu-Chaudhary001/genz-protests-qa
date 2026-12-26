@@ -22,6 +22,7 @@ from langchain_chroma import Chroma
 from langchain_core.documents import Document
 from langsmith import traceable, wrappers
 
+from chunking import chunk_label
 from document_loader import load_web_pages, load_wikipedia, search_web, search_wikipedia
 from vector_store import source_filter
 
@@ -36,13 +37,7 @@ MAX_HISTORY_MESSAGES = 6  # get_chat_history gives the supervisor the last 3 que
 
 def _cite(doc: Document) -> str:
     """Short source label for a chunk, e.g. 'amnesty.pdf, page 4' or a URL."""
-    m = doc.metadata
-    label = m.get("source", "unknown")
-    if "page" in m:
-        label += f", page {m['page']}"
-    if m.get("url") and m["url"] != m.get("source"):
-        label += f" ({m['url']})"
-    return label
+    return chunk_label(doc.metadata)
 
 
 # ---------- prompts ----------
